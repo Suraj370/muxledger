@@ -1,20 +1,30 @@
-// Package queue hands export chunks to workers through Postgres.
+// Package queue hands export work to workers through Postgres.
 //
-// A worker claims one chunk with FOR UPDATE SKIP LOCKED, so concurrent
-// claimers never block on or double-claim the same row. A claim is a lease
-// with an expiry: if the worker dies, the chunk becomes claimable again once
-// the lease expires. That is the self-healing part; there is no broker.
+// There are two kinds of work, both leased the same way:
 //
-// Every claim increments the chunk's attempts counter and the lease records
-// that number. Complete, Fail and Extend only act if the chunk is still
-// LEASED by the same worker at the same attempt, so a worker whose lease
+//   - Chunks: a worker claims one with FOR UPDATE SKIP LOCKED, so concurrent
+//     claimers never block on or double-claim the same row.
+//   - Mux steps: when a job's last chunk is DONE the job becomes MUXING, and a
+//     worker claims the job itself to concatenate the chunks.
+//
+// A claim is a lease with an expiry: if the worker dies, the work becomes
+// claimable again once the lease expires. That is the self-healing part;
+// there is no broker.
+//
+// Every claim increments an attempts counter and the lease records that
+// number. Completing, failing or extending a lease only works if the row is
+// still held by the same worker at the same attempt, so a worker whose lease
 // expired and was re-claimed by someone else gets ErrLeaseLost instead of
 // overwriting the new owner's state.
 //
+// Credits move atomically with job state: the hold is captured in the same
+// transaction that marks the job COMPLETED (FinishMux) and voided in the
+// same transaction that marks it FAILED.
+//
 // Lock order: export_jobs -> export_chunks -> accounts -> credit_holds.
-// Claim and Extend lock a single chunk and never wait on a job lock (Claim
-// promotes the job to RUNNING only via SKIP LOCKED), so they cannot form a
-// cycle with Complete/Fail, which lock the job first.
+// Claim, Extend and ClaimMux never wait on a lock (they lock one row via SKIP
+// LOCKED, or one chunk that only job-locking callers wait on), so they cannot
+// form a cycle with the calls that lock the job first.
 package queue
 
 import (
@@ -31,9 +41,9 @@ import (
 )
 
 var (
-	// ErrNoWork means no chunk is claimable right now.
-	ErrNoWork = errors.New("queue: no claimable chunk")
-	// ErrLeaseLost means the lease expired and the chunk was re-claimed, or
+	// ErrNoWork means nothing is claimable right now.
+	ErrNoWork = errors.New("queue: no claimable work")
+	// ErrLeaseLost means the lease expired and the work was re-claimed, or
 	// the job was failed underneath it. The worker must stop and discard its output.
 	ErrLeaseLost = errors.New("queue: lease lost")
 )
@@ -45,9 +55,29 @@ type Lease struct {
 	ChunkIndex int
 	StartMs    int64
 	EndMs      int64
+	Frames     int    // exact frame count of the span; 0 if unknown
+	InputPath  string // the job's source media
 	WorkerID   string
 	Attempt    int // fencing token: the chunk's attempts value at claim time
 	ExpiresAt  time.Time
+}
+
+// MuxLease is a claimed mux step. Pass it back unchanged to FinishMux,
+// FailMux or ExtendMux.
+type MuxLease struct {
+	JobID      uuid.UUID
+	OutputPath string
+	// Chunks are the job's DONE chunks in order; Attempt identifies which
+	// render produced each one's output.
+	Chunks    []DoneChunk
+	WorkerID  string
+	Attempt   int // fencing token: the job's mux_attempts value at claim time
+	ExpiresAt time.Time
+}
+
+type DoneChunk struct {
+	Index   int
+	Attempt int
 }
 
 type Queue struct {
@@ -55,8 +85,8 @@ type Queue struct {
 	maxAttempts int
 }
 
-// New returns a queue that gives each chunk at most maxAttempts claims before
-// failing its job.
+// New returns a queue that gives each chunk, and each job's mux step, at most
+// maxAttempts claims before failing the job.
 func New(pool *pgxpool.Pool, maxAttempts int) *Queue {
 	if maxAttempts < 1 {
 		panic("queue: maxAttempts must be >= 1")
@@ -89,11 +119,13 @@ func (q *Queue) Claim(ctx context.Context, workerID string, leaseFor time.Durati
 			       lease_expires_at = now() + $2 * interval '1 millisecond',
 			       attempts         = c.attempts + 1,
 			       updated_at       = now()
-			  FROM candidate
-			 WHERE c.id = candidate.id
-			RETURNING c.id, c.job_id, c.chunk_index, c.start_ms, c.end_ms, c.attempts, c.lease_expires_at`,
+			  FROM candidate, export_jobs j
+			 WHERE c.id = candidate.id AND j.id = c.job_id
+			RETURNING c.id, c.job_id, c.chunk_index, c.start_ms, c.end_ms, c.frames,
+			          j.input_path, c.attempts, c.lease_expires_at`,
 			workerID, leaseFor.Milliseconds(), q.maxAttempts,
-		).Scan(&l.ChunkID, &l.JobID, &l.ChunkIndex, &l.StartMs, &l.EndMs, &l.Attempt, &l.ExpiresAt)
+		).Scan(&l.ChunkID, &l.JobID, &l.ChunkIndex, &l.StartMs, &l.EndMs, &l.Frames,
+			&l.InputPath, &l.Attempt, &l.ExpiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNoWork
 		}
@@ -141,12 +173,12 @@ func (q *Queue) Extend(ctx context.Context, l Lease, leaseFor time.Duration) (ti
 }
 
 // Complete marks the leased chunk DONE. If it was the job's last unfinished
-// chunk, the job becomes COMPLETED and its credit hold is captured in the same
-// transaction; jobCompleted reports that.
+// chunk, the job becomes MUXING (unclaimed, so ClaimMux will hand it out);
+// muxReady reports that. Credits are not touched until FinishMux.
 //
 // A lease that expired but was not re-claimed can still complete: the work
 // was done and nobody else has started it again.
-func (q *Queue) Complete(ctx context.Context, l Lease) (jobCompleted bool, err error) {
+func (q *Queue) Complete(ctx context.Context, l Lease) (muxReady bool, err error) {
 	err = pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
 		// The job lock serializes all Complete/Fail calls for this job, which
 		// makes the "any chunks left?" count below exact.
@@ -181,19 +213,16 @@ func (q *Queue) Complete(ctx context.Context, l Lease) (jobCompleted bool, err e
 			}
 			return nil
 		}
-		if err := setJobStatus(ctx, tx, l.JobID, "COMPLETED"); err != nil {
+		if err := setJobStatus(ctx, tx, l.JobID, "MUXING"); err != nil {
 			return err
 		}
-		if err := ledger.CaptureHoldTx(ctx, tx, l.JobID); err != nil {
-			return fmt.Errorf("capture hold: %w", err)
-		}
-		jobCompleted = true
+		muxReady = true
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	return jobCompleted, nil
+	return muxReady, nil
 }
 
 // Fail records a failed attempt. If the chunk has attempts left it goes back
@@ -242,55 +271,197 @@ func (q *Queue) Fail(ctx context.Context, l Lease, reason string) (jobFailed boo
 	return jobFailed, nil
 }
 
-// ReapExhausted fails jobs that have a chunk whose last allowed lease expired:
-// the worker died on its final attempt, so Claim will never hand the chunk out
-// again and nobody will call Fail for it. Run it periodically. Returns the
-// number of jobs it failed.
+// ClaimMux leases the mux step of a MUXING job that is unclaimed or whose mux
+// lease expired, and has mux attempts left. Returns ErrNoWork if there is none.
+func (q *Queue) ClaimMux(ctx context.Context, workerID string, leaseFor time.Duration) (MuxLease, error) {
+	if workerID == "" || leaseFor <= 0 {
+		return MuxLease{}, fmt.Errorf("queue: claim needs a worker id and a positive lease")
+	}
+	ml := MuxLease{WorkerID: workerID}
+	err := pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			WITH candidate AS (
+				SELECT id
+				  FROM export_jobs
+				 WHERE status = 'MUXING'
+				   AND (mux_lease_expires_at IS NULL OR mux_lease_expires_at < now())
+				   AND mux_attempts < $3
+				 ORDER BY updated_at
+				 LIMIT 1
+				 FOR UPDATE SKIP LOCKED
+			)
+			UPDATE export_jobs j
+			   SET mux_owner            = $1,
+			       mux_lease_expires_at = now() + $2 * interval '1 millisecond',
+			       mux_attempts         = j.mux_attempts + 1,
+			       updated_at           = now()
+			  FROM candidate
+			 WHERE j.id = candidate.id
+			RETURNING j.id, j.output_path, j.mux_attempts, j.mux_lease_expires_at`,
+			workerID, leaseFor.Milliseconds(), q.maxAttempts,
+		).Scan(&ml.JobID, &ml.OutputPath, &ml.Attempt, &ml.ExpiresAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNoWork
+		}
+		if err != nil {
+			return fmt.Errorf("claim mux: %w", err)
+		}
+
+		// Chunks of a MUXING job are all DONE and never change again.
+		rows, err := tx.Query(ctx,
+			`SELECT chunk_index, attempts FROM export_chunks WHERE job_id = $1 ORDER BY chunk_index`,
+			ml.JobID)
+		if err != nil {
+			return fmt.Errorf("list chunks: %w", err)
+		}
+		ml.Chunks, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (DoneChunk, error) {
+			var c DoneChunk
+			err := r.Scan(&c.Index, &c.Attempt)
+			return c, err
+		})
+		if err != nil {
+			return fmt.Errorf("list chunks: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return MuxLease{}, err
+	}
+	return ml, nil
+}
+
+// ExtendMux pushes the mux lease expiry to now+leaseFor, or returns ErrLeaseLost.
+func (q *Queue) ExtendMux(ctx context.Context, ml MuxLease, leaseFor time.Duration) (time.Time, error) {
+	var expires time.Time
+	err := q.pool.QueryRow(ctx, `
+		UPDATE export_jobs
+		   SET mux_lease_expires_at = now() + $4 * interval '1 millisecond', updated_at = now()
+		 WHERE id = $1 AND status = 'MUXING' AND mux_owner = $2 AND mux_attempts = $3
+		RETURNING mux_lease_expires_at`,
+		ml.JobID, ml.WorkerID, ml.Attempt, leaseFor.Milliseconds(),
+	).Scan(&expires)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrLeaseLost
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("extend mux lease: %w", err)
+	}
+	return expires, nil
+}
+
+// FinishMux marks the job COMPLETED and captures its credit hold, in one
+// transaction. Call it only once the final output is in place.
+func (q *Queue) FinishMux(ctx context.Context, ml MuxLease) error {
+	return pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE export_jobs
+			   SET status = 'COMPLETED', mux_owner = NULL, mux_lease_expires_at = NULL, updated_at = now()
+			 WHERE id = $1 AND status = 'MUXING' AND mux_owner = $2 AND mux_attempts = $3`,
+			ml.JobID, ml.WorkerID, ml.Attempt,
+		)
+		if err != nil {
+			return fmt.Errorf("complete job: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrLeaseLost
+		}
+		if err := ledger.CaptureHoldTx(ctx, tx, ml.JobID); err != nil {
+			return fmt.Errorf("capture hold: %w", err)
+		}
+		return nil
+	})
+}
+
+// FailMux records a failed mux attempt. With attempts left, the job stays
+// MUXING and is released for another try. Otherwise the job fails and its
+// hold is voided, in one transaction. jobFailed reports that.
+func (q *Queue) FailMux(ctx context.Context, ml MuxLease, reason string) (jobFailed bool, err error) {
+	err = pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE export_jobs
+			   SET mux_owner = NULL, mux_lease_expires_at = NULL, last_error = $4, updated_at = now()
+			 WHERE id = $1 AND status = 'MUXING' AND mux_owner = $2 AND mux_attempts = $3`,
+			ml.JobID, ml.WorkerID, ml.Attempt, reason,
+		)
+		if err != nil {
+			return fmt.Errorf("release mux: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrLeaseLost
+		}
+		if ml.Attempt < q.maxAttempts {
+			return nil
+		}
+		if err := failJob(ctx, tx, ml.JobID,
+			fmt.Sprintf("mux failed after %d attempts: %s", ml.Attempt, reason),
+		); err != nil {
+			return err
+		}
+		jobFailed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return jobFailed, nil
+}
+
+// ReapExhausted fails jobs whose last allowed lease expired, on a chunk or on
+// the mux step: the worker died on its final attempt, so nothing will claim
+// the work again and nobody will report the failure. Run it periodically.
+// Returns the number of jobs it failed.
 func (q *Queue) ReapExhausted(ctx context.Context) (int, error) {
 	rows, err := q.pool.Query(ctx, `
-		SELECT DISTINCT job_id
+		SELECT job_id
 		  FROM export_chunks
-		 WHERE status = 'LEASED' AND lease_expires_at < now() AND attempts >= $1`,
+		 WHERE status = 'LEASED' AND lease_expires_at < now() AND attempts >= $1
+		UNION
+		SELECT id
+		  FROM export_jobs
+		 WHERE status = 'MUXING' AND mux_lease_expires_at < now() AND mux_attempts >= $1`,
 		q.maxAttempts,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("find exhausted chunks: %w", err)
+		return 0, fmt.Errorf("find exhausted work: %w", err)
 	}
 	jobIDs, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 	if err != nil {
-		return 0, fmt.Errorf("find exhausted chunks: %w", err)
+		return 0, fmt.Errorf("find exhausted work: %w", err)
 	}
 
 	reaped := 0
 	for _, jobID := range jobIDs {
 		err := pgx.BeginFunc(ctx, q.pool, func(tx pgx.Tx) error {
-			status, err := lockJob(ctx, tx, jobID)
-			if err != nil {
-				return err
-			}
-			if status != "PENDING" && status != "RUNNING" {
-				return nil // settled since we looked
-			}
 			// Recheck under the job lock: the holder may have finished in time.
-			var chunkIndex, attempts int
-			err = tx.QueryRow(ctx, `
-				SELECT chunk_index, attempts
-				  FROM export_chunks
-				 WHERE job_id = $1 AND status = 'LEASED' AND lease_expires_at < now() AND attempts >= $2
-				 ORDER BY chunk_index
-				 LIMIT 1
-				 FOR UPDATE`,
+			var reason string
+			err := tx.QueryRow(ctx, `
+				SELECT coalesce(CASE
+				         WHEN j.status = 'MUXING'
+				              AND j.mux_lease_expires_at < now() AND j.mux_attempts >= $2
+				           THEN format('mux lease expired after %s attempts', j.mux_attempts)
+				         WHEN j.status IN ('PENDING', 'RUNNING')
+				           THEN (SELECT format('chunk %s lease expired after %s attempts', c.chunk_index, c.attempts)
+				                   FROM export_chunks c
+				                  WHERE c.job_id = j.id AND c.status = 'LEASED'
+				                    AND c.lease_expires_at < now() AND c.attempts >= $2
+				                  ORDER BY c.chunk_index
+				                  LIMIT 1)
+				       END, '')
+				  FROM export_jobs j
+				 WHERE j.id = $1
+				   FOR UPDATE OF j`,
 				jobID, q.maxAttempts,
-			).Scan(&chunkIndex, &attempts)
+			).Scan(&reason)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
 			if err != nil {
-				return fmt.Errorf("recheck exhausted chunk: %w", err)
+				return fmt.Errorf("recheck exhausted job: %w", err)
 			}
-			if err := failJob(ctx, tx, jobID,
-				fmt.Sprintf("chunk %d lease expired after %d attempts", chunkIndex, attempts),
-			); err != nil {
+			if reason == "" {
+				return nil
+			}
+			if err := failJob(ctx, tx, jobID, reason); err != nil {
 				return err
 			}
 			reaped++
@@ -318,9 +489,13 @@ func lockJob(ctx context.Context, tx pgx.Tx, jobID uuid.UUID) (string, error) {
 	return status, nil
 }
 
+// setJobStatus moves the job to status with no mux lease held: every caller
+// either leaves MUXING, or enters it unclaimed.
 func setJobStatus(ctx context.Context, tx pgx.Tx, jobID uuid.UUID, status string) error {
-	if _, err := tx.Exec(ctx,
-		`UPDATE export_jobs SET status = $2, updated_at = now() WHERE id = $1`, jobID, status,
+	if _, err := tx.Exec(ctx, `
+		UPDATE export_jobs
+		   SET status = $2, mux_owner = NULL, mux_lease_expires_at = NULL, updated_at = now()
+		 WHERE id = $1`, jobID, status,
 	); err != nil {
 		return fmt.Errorf("set job %s: %w", status, err)
 	}
@@ -341,6 +516,11 @@ func failJob(ctx context.Context, tx pgx.Tx, jobID uuid.UUID, reason string) err
 	}
 	if err := setJobStatus(ctx, tx, jobID, "FAILED"); err != nil {
 		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE export_jobs SET last_error = $2 WHERE id = $1`, jobID, reason,
+	); err != nil {
+		return fmt.Errorf("record job error: %w", err)
 	}
 	if err := ledger.VoidHoldTx(ctx, tx, jobID); err != nil {
 		return fmt.Errorf("void hold: %w", err)

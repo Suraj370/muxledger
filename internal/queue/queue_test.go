@@ -126,6 +126,39 @@ func (f *fixture) assertCaptured(s jobState, nChunks int) {
 	}
 }
 
+// mux runs the job's mux step. Before it, the job must be waiting in MUXING
+// with its hold still HELD: nothing is charged until the output exists.
+func (f *fixture) mux(q *queue.Queue, jobID uuid.UUID) {
+	f.t.Helper()
+	var status, hold string
+	if err := f.pool.QueryRow(f.ctx,
+		`SELECT j.status, h.status FROM export_jobs j JOIN credit_holds h ON h.job_id = j.id WHERE j.id = $1`,
+		jobID,
+	).Scan(&status, &hold); err != nil {
+		f.t.Fatalf("load job: %v", err)
+	}
+	if status != "MUXING" || hold != ledger.HoldHeld {
+		f.t.Fatalf("before mux: job %s / hold %s, want MUXING / HELD", status, hold)
+	}
+	ml, err := q.ClaimMux(f.ctx, "muxer", longLease)
+	if err != nil || ml.JobID != jobID {
+		f.t.Fatalf("ClaimMux: job %s err=%v, want job %s", ml.JobID, err, jobID)
+	}
+	if err := q.FinishMux(f.ctx, ml); err != nil {
+		f.t.Fatalf("FinishMux: %v", err)
+	}
+}
+
+// expireMux moves a job's mux lease into the past.
+func (f *fixture) expireMux(jobID uuid.UUID) {
+	f.t.Helper()
+	if _, err := f.pool.Exec(f.ctx,
+		`UPDATE export_jobs SET mux_lease_expires_at = now() - interval '1 second' WHERE id = $1`, jobID,
+	); err != nil {
+		f.t.Fatalf("expire mux lease: %v", err)
+	}
+}
+
 // assertVoided: job failed, nothing charged, nothing left reserved.
 func (f *fixture) assertVoided(s jobState) {
 	f.t.Helper()
@@ -208,6 +241,7 @@ func TestClaim_ConcurrentWorkersNeverDoubleClaim(t *testing.T) {
 	if completions != 1 {
 		t.Errorf("Complete reported job completion %d times, want 1", completions)
 	}
+	f.mux(q, jobID)
 	f.assertCaptured(f.state(jobID, accountID), nChunks)
 }
 
@@ -247,6 +281,7 @@ func TestClaim_ExpiredLeaseIsReclaimedAndZombieIsFenced(t *testing.T) {
 	if err != nil || !done {
 		t.Fatalf("heir Complete: done=%v err=%v, want done", done, err)
 	}
+	f.mux(q, jobID)
 	f.assertCaptured(f.state(jobID, accountID), 1)
 }
 
@@ -307,6 +342,7 @@ func TestExpiredLease_ZombieCompleteRacesReclaim(t *testing.T) {
 			t.Fatalf("round %d: zombie err=%v and %d claimers won; want exactly one winner",
 				round, zombieErr, len(won))
 		}
+		f.mux(q, jobID)
 		f.assertCaptured(f.state(jobID, accountID), 1)
 	}
 	t.Logf("zombie won %d rounds, a re-claimer won %d", zombieWins, heirWins)
@@ -458,5 +494,110 @@ func TestReapExhausted_FailsJobsStuckOnLastAttempt(t *testing.T) {
 	if done, err := q.Complete(f.ctx, l); err != nil || !done {
 		t.Fatalf("rescuer Complete: done=%v err=%v", done, err)
 	}
+	f.mux(q, healthyJob)
 	f.assertCaptured(f.state(healthyJob, healthyAccount), 1)
+}
+
+// A muxer that dies is replaced once its mux lease expires, and the dead one
+// can no longer finish, fail or extend. The job is charged exactly once.
+func TestMux_CrashedMuxerIsReplacedAndFenced(t *testing.T) {
+	f := newFixture(t)
+	q := queue.New(f.pool, 3)
+	jobID, accountID := f.newJob(2)
+	for i := range 2 {
+		ready, err := q.Complete(f.ctx, f.claim(q, "w"))
+		if err != nil || ready != (i == 1) {
+			t.Fatalf("Complete chunk %d: muxReady=%v err=%v", i, ready, err)
+		}
+	}
+
+	dead, err := q.ClaimMux(f.ctx, "dead", longLease)
+	if err != nil {
+		t.Fatalf("ClaimMux: %v", err)
+	}
+	if _, err := q.ClaimMux(f.ctx, "eager", longLease); !errors.Is(err, queue.ErrNoWork) {
+		t.Fatalf("ClaimMux during live mux lease: got %v, want ErrNoWork", err)
+	}
+
+	f.expireMux(jobID)
+	heir, err := q.ClaimMux(f.ctx, "heir", longLease)
+	if err != nil {
+		t.Fatalf("heir ClaimMux: %v", err)
+	}
+	if heir.JobID != jobID || heir.Attempt != 2 || len(heir.Chunks) != 2 {
+		t.Fatalf("heir lease %+v, want job %s attempt 2 with 2 chunks", heir, jobID)
+	}
+	for i, c := range heir.Chunks {
+		if c.Index != i || c.Attempt != 1 {
+			t.Errorf("chunk %d = %+v, want index %d rendered on attempt 1", i, c, i)
+		}
+	}
+
+	if _, err := q.ExtendMux(f.ctx, dead, longLease); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Errorf("dead ExtendMux: got %v, want ErrLeaseLost", err)
+	}
+	if err := q.FinishMux(f.ctx, dead); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Errorf("dead FinishMux: got %v, want ErrLeaseLost", err)
+	}
+	if _, err := q.FailMux(f.ctx, dead, "boom"); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Errorf("dead FailMux: got %v, want ErrLeaseLost", err)
+	}
+
+	if _, err := q.ExtendMux(f.ctx, heir, longLease); err != nil {
+		t.Errorf("heir ExtendMux: %v", err)
+	}
+	if err := q.FinishMux(f.ctx, heir); err != nil {
+		t.Fatalf("heir FinishMux: %v", err)
+	}
+	if err := q.FinishMux(f.ctx, heir); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Errorf("second FinishMux: got %v, want ErrLeaseLost", err)
+	}
+	f.assertCaptured(f.state(jobID, accountID), 2)
+}
+
+// Mux failures are retried until attempts run out, then the job fails and the
+// hold is voided. A muxer that dies on its last attempt is reaped the same way.
+func TestMux_ExhaustedMuxFailsJobAndVoidsHold(t *testing.T) {
+	const maxAttempts = 2
+	f := newFixture(t)
+	q := queue.New(f.pool, maxAttempts)
+	readyJob := func() (uuid.UUID, uuid.UUID) {
+		jobID, accountID := f.newJob(1)
+		if ready, err := q.Complete(f.ctx, f.claim(q, "w")); err != nil || !ready {
+			t.Fatalf("Complete: muxReady=%v err=%v", ready, err)
+		}
+		return jobID, accountID
+	}
+
+	failing, failingAccount := readyJob()
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		ml, err := q.ClaimMux(f.ctx, "m", longLease)
+		if err != nil || ml.Attempt != attempt {
+			t.Fatalf("ClaimMux: attempt %d err=%v, want attempt %d", ml.Attempt, err, attempt)
+		}
+		jobFailed, err := q.FailMux(f.ctx, ml, "disk full")
+		if err != nil || jobFailed != (attempt == maxAttempts) {
+			t.Fatalf("FailMux attempt %d: jobFailed=%v err=%v", attempt, jobFailed, err)
+		}
+	}
+	s := f.state(failing, failingAccount)
+	f.assertVoided(s)
+	if s.chunks["DONE"] != 1 {
+		t.Errorf("chunks %v, want the rendered chunk to stay DONE", s.chunks)
+	}
+
+	crashed, crashedAccount := readyJob()
+	for range maxAttempts {
+		if _, err := q.ClaimMux(f.ctx, "doomed", longLease); err != nil {
+			t.Fatalf("ClaimMux: %v", err)
+		}
+		f.expireMux(crashed)
+	}
+	if _, err := q.ClaimMux(f.ctx, "m", longLease); !errors.Is(err, queue.ErrNoWork) {
+		t.Fatalf("ClaimMux of exhausted job: got %v, want ErrNoWork", err)
+	}
+	if n, err := q.ReapExhausted(f.ctx); err != nil || n != 1 {
+		t.Fatalf("ReapExhausted: reaped %d err=%v, want 1", n, err)
+	}
+	f.assertVoided(f.state(crashed, crashedAccount))
 }

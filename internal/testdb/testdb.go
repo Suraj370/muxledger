@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,7 +32,7 @@ func URL() string {
 
 // New creates an empty database, applies migrations/*.sql, and returns a pool
 // on it with up to maxConns connections. The database is dropped when the
-// test ends.
+// test ends. pool.Config().ConnString() is the new database's URL.
 func New(t *testing.T, maxConns int32) *pgxpool.Pool {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -63,11 +64,17 @@ func New(t *testing.T, maxConns int32) *pgxpool.Pool {
 		}
 	})
 
-	cfg, err := pgxpool.ParseConfig(URL())
+	u, err := url.Parse(URL())
+	if err != nil {
+		t.Fatalf("parse database url (must be a postgres:// URL): %v", err)
+	}
+	u.Path = "/" + name
+	// Built from a URL naming the new database, so pool.Config().ConnString()
+	// can be handed to other processes.
+	cfg, err := pgxpool.ParseConfig(u.String())
 	if err != nil {
 		t.Fatalf("parse database url: %v", err)
 	}
-	cfg.ConnConfig.Database = name
 	cfg.MaxConns = maxConns
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

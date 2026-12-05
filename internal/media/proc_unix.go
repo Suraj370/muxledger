@@ -15,6 +15,7 @@ type procGroup struct{}
 
 func newProcGroup(cmd *exec.Cmd) (procGroup, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setParentDeathSignal(cmd.SysProcAttr)
 	cmd.Cancel = func() error {
 		// Negative pid: signal every process in the group.
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -43,9 +44,12 @@ const (
 )
 
 // Chunk is one time range of the export, in milliseconds of source media.
+// Frames is the exact number of video frames in the range, if known; the
+// worker needs it to stop a render precisely on the boundary.
 type Chunk struct {
 	StartMs int64
 	EndMs   int64
+	Frames  int
 }
 
 type ReserveExportParams struct {
@@ -53,6 +57,8 @@ type ReserveExportParams struct {
 	IdempotencyKey string
 	CostCredits    int64
 	Chunks         []Chunk
+	InputPath      string // source media the worker renders from
+	OutputPath     string // where the worker writes the finished export
 }
 
 type Reservation struct {
@@ -101,16 +107,18 @@ func (l *Ledger) ReserveExport(ctx context.Context, p ReserveExportParams) (Rese
 		// either committed (and is visible to this new statement) or rolled back.
 		var existing Reservation
 		var totalChunks int
+		var inputPath, outputPath string
 		err = tx.QueryRow(ctx,
-			`SELECT j.id, h.id, j.cost_credits, j.total_chunks
+			`SELECT j.id, h.id, j.cost_credits, j.total_chunks, j.input_path, j.output_path
 			   FROM export_jobs j
 			   JOIN credit_holds h ON h.job_id = j.id
 			  WHERE j.account_id = $1 AND j.idempotency_key = $2`,
 			p.AccountID, p.IdempotencyKey,
-		).Scan(&existing.JobID, &existing.HoldID, &existing.CostCredits, &totalChunks)
+		).Scan(&existing.JobID, &existing.HoldID, &existing.CostCredits, &totalChunks, &inputPath, &outputPath)
 		switch {
 		case err == nil:
-			if existing.CostCredits != p.CostCredits || totalChunks != len(p.Chunks) {
+			if existing.CostCredits != p.CostCredits || totalChunks != len(p.Chunks) ||
+				inputPath != p.InputPath || outputPath != p.OutputPath {
 				return ErrIdempotencyConflict
 			}
 			existing.Replayed = true
@@ -127,9 +135,10 @@ func (l *Ledger) ReserveExport(ctx context.Context, p ReserveExportParams) (Rese
 		res = Reservation{JobID: uuid.New(), HoldID: uuid.New(), CostCredits: p.CostCredits}
 
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO export_jobs (id, account_id, idempotency_key, cost_credits, total_chunks)
-			 VALUES ($1, $2, $3, $4, $5)`,
-			res.JobID, p.AccountID, p.IdempotencyKey, p.CostCredits, len(p.Chunks),
+			`INSERT INTO export_jobs
+			        (id, account_id, idempotency_key, cost_credits, total_chunks, input_path, output_path)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			res.JobID, p.AccountID, p.IdempotencyKey, p.CostCredits, len(p.Chunks), p.InputPath, p.OutputPath,
 		); err != nil {
 			return fmt.Errorf("insert job: %w", err)
 		}
@@ -154,15 +163,16 @@ func (l *Ledger) ReserveExport(ctx context.Context, p ReserveExportParams) (Rese
 		idx := make([]int32, len(p.Chunks))
 		starts := make([]int64, len(p.Chunks))
 		ends := make([]int64, len(p.Chunks))
+		frames := make([]int32, len(p.Chunks))
 		for i, c := range p.Chunks {
-			ids[i], idx[i], starts[i], ends[i] = uuid.New(), int32(i), c.StartMs, c.EndMs
+			ids[i], idx[i], starts[i], ends[i], frames[i] = uuid.New(), int32(i), c.StartMs, c.EndMs, int32(c.Frames)
 		}
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO export_chunks (id, job_id, chunk_index, start_ms, end_ms)
-			 SELECT u.id, $1, u.idx, u.start_ms, u.end_ms
-			   FROM unnest($2::uuid[], $3::int[], $4::bigint[], $5::bigint[])
-			        AS u(id, idx, start_ms, end_ms)`,
-			res.JobID, ids, idx, starts, ends,
+			`INSERT INTO export_chunks (id, job_id, chunk_index, start_ms, end_ms, frames)
+			 SELECT u.id, $1, u.idx, u.start_ms, u.end_ms, u.frames
+			   FROM unnest($2::uuid[], $3::int[], $4::bigint[], $5::bigint[], $6::int[])
+			        AS u(id, idx, start_ms, end_ms, frames)`,
+			res.JobID, ids, idx, starts, ends, frames,
 		); err != nil {
 			return fmt.Errorf("insert chunks: %w", err)
 		}
@@ -271,8 +281,8 @@ func (p ReserveExportParams) validate() error {
 		return fmt.Errorf("%w: at least one chunk is required", ErrInvalidRequest)
 	}
 	for i, c := range p.Chunks {
-		if c.StartMs < 0 || c.EndMs <= c.StartMs {
-			return fmt.Errorf("%w: chunk %d has invalid range [%d, %d)", ErrInvalidRequest, i, c.StartMs, c.EndMs)
+		if c.StartMs < 0 || c.EndMs <= c.StartMs || c.Frames < 0 || c.Frames > math.MaxInt32 {
+			return fmt.Errorf("%w: chunk %d has invalid range [%d, %d) or frame count %d", ErrInvalidRequest, i, c.StartMs, c.EndMs, c.Frames)
 		}
 	}
 	return nil
