@@ -1,0 +1,24 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    # Concurrency tests give every goroutine its own connection, and
+    # `go test ./...` runs packages in parallel: the default 100 is too few.
+    command: ["postgres", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_USER: muxledger
+      POSTGRES_PASSWORD: muxledger
+      POSTGRES_DB: muxledger
+    ports:
+      - "5432:5432"
+    volumes:
+      # Applied once, on first start of an empty data volume.
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U muxledger -d muxledger"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
