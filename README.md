@@ -1,4 +1,4 @@
-# Project: Self-Healing Parallel FFmpeg Exporter + Idempotent Credit Ledger
+#  Self-Healing Parallel FFmpeg Exporter + Idempotent Credit Ledger
 
 ## Stack & Hard Constraints
 - Go 1.25+, PostgreSQL 16+, `github.com/jackc/pgx/v5` (use `pgxpool`, never `database/sql` or ORMs).
