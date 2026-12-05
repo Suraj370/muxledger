@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"muxledger/internal/media"
 	"muxledger/internal/queue"
 	"muxledger/internal/worker"
 )
@@ -36,8 +37,12 @@ func run() error {
 		maxAttempts = flag.Int("max-attempts", 3, "claims per chunk (and per mux step) before the job fails")
 		lease       = flag.Duration("lease", 15*time.Second, "lease length, renewed on every FFmpeg progress tick")
 		poll        = flag.Duration("poll", 500*time.Millisecond, "idle poll interval")
+		progress    = flag.Duration("progress-interval", 500*time.Millisecond, "how often a render reports progress and renews its lease")
 	)
 	flag.Parse()
+	if *progress > 0 {
+		media.ProgressInterval = *progress
+	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("worker", *id)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

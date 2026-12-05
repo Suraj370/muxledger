@@ -133,7 +133,7 @@ func (w *Worker) render(ctx context.Context, l queue.Lease) error {
 	renderCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	onProgress := func(frames int) {
-		_, err := w.q.Extend(ctx, l, w.cfg.LeaseDuration)
+		_, err := w.q.Heartbeat(ctx, l, frames, w.cfg.LeaseDuration)
 		switch {
 		case errors.Is(err, queue.ErrLeaseLost):
 			cancel(errLeaseLost)

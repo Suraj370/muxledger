@@ -118,6 +118,11 @@ func (q *Queue) Claim(ctx context.Context, workerID string, leaseFor time.Durati
 			       lease_owner      = $1,
 			       lease_expires_at = now() + $2 * interval '1 millisecond',
 			       attempts         = c.attempts + 1,
+			       -- Reclaiming an expired lease: bank the dead attempt's time
+			       -- up to its last heartbeat. leased_at is NULL otherwise.
+			       compute_ms       = c.compute_ms + `+bankedMs("c.updated_at", "c.leased_at")+`,
+			       leased_at        = now(),
+			       frames_rendered  = 0,
 			       updated_at       = now()
 			  FROM candidate, export_jobs j
 			 WHERE c.id = candidate.id AND j.id = c.job_id
@@ -155,13 +160,32 @@ func (q *Queue) Claim(ctx context.Context, workerID string, leaseFor time.Durati
 // Extend pushes the lease expiry to now+leaseFor. Long-running workers call it
 // as a heartbeat. Returns the new expiry, or ErrLeaseLost.
 func (q *Queue) Extend(ctx context.Context, l Lease, leaseFor time.Duration) (time.Time, error) {
+	return q.extend(ctx, l, leaseFor, -1)
+}
+
+// Heartbeat is Extend that also records how many frames this attempt has
+// rendered so far (clamped to the chunk's frame count, when known), so the
+// API can report real progress.
+func (q *Queue) Heartbeat(ctx context.Context, l Lease, framesRendered int, leaseFor time.Duration) (time.Time, error) {
+	if framesRendered < 0 {
+		framesRendered = 0
+	}
+	return q.extend(ctx, l, leaseFor, framesRendered)
+}
+
+// extend renews the lease; framesRendered < 0 leaves progress unchanged.
+func (q *Queue) extend(ctx context.Context, l Lease, leaseFor time.Duration, framesRendered int) (time.Time, error) {
 	var expires time.Time
 	err := q.pool.QueryRow(ctx, `
 		UPDATE export_chunks
-		   SET lease_expires_at = now() + $4 * interval '1 millisecond', updated_at = now()
+		   SET lease_expires_at = now() + $4 * interval '1 millisecond',
+		       frames_rendered  = CASE WHEN $5::int < 0 THEN frames_rendered
+		                               WHEN frames > 0  THEN least($5::int, frames)
+		                               ELSE $5::int END,
+		       updated_at = now()
 		 WHERE id = $1 AND status = 'LEASED' AND lease_owner = $2 AND attempts = $3
 		RETURNING lease_expires_at`,
-		l.ChunkID, l.WorkerID, l.Attempt, leaseFor.Milliseconds(),
+		l.ChunkID, l.WorkerID, l.Attempt, leaseFor.Milliseconds(), framesRendered,
 	).Scan(&expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, ErrLeaseLost
@@ -189,7 +213,10 @@ func (q *Queue) Complete(ctx context.Context, l Lease) (muxReady bool, err error
 
 		tag, err := tx.Exec(ctx, `
 			UPDATE export_chunks
-			   SET status = 'DONE', lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+			   SET status = 'DONE', lease_owner = NULL, lease_expires_at = NULL,
+			       compute_ms = compute_ms + `+bankedMs("now()", "leased_at")+`, leased_at = NULL,
+			       frames_rendered = frames,
+			       updated_at = now()
 			 WHERE id = $1 AND job_id = $2 AND status = 'LEASED' AND lease_owner = $3 AND attempts = $4`,
 			l.ChunkID, l.JobID, l.WorkerID, l.Attempt,
 		)
@@ -243,6 +270,9 @@ func (q *Queue) Fail(ctx context.Context, l Lease, reason string) (jobFailed boo
 		tag, err := tx.Exec(ctx, `
 			UPDATE export_chunks
 			   SET status = $5, lease_owner = NULL, lease_expires_at = NULL,
+			       compute_ms = compute_ms + `+bankedMs("now()", "leased_at")+`, leased_at = NULL,
+			       -- A retry starts from frame 0; a final failure keeps where it died.
+			       frames_rendered = CASE WHEN $5 = 'PENDING' THEN 0 ELSE frames_rendered END,
 			       last_error = $6, updated_at = now()
 			 WHERE id = $1 AND job_id = $2 AND status = 'LEASED' AND lease_owner = $3 AND attempts = $4`,
 			l.ChunkID, l.JobID, l.WorkerID, l.Attempt, next, reason,
@@ -474,6 +504,13 @@ func (q *Queue) ReapExhausted(ctx context.Context) (int, error) {
 	return reaped, nil
 }
 
+// bankedMs is a SQL expression for the milliseconds from `from` to `until`,
+// or 0 when `from` is NULL (no attempt in flight). It banks an attempt's
+// render time into export_chunks.compute_ms.
+func bankedMs(until, from string) string {
+	return fmt.Sprintf("greatest(0, (extract(epoch FROM (%s - %s)) * 1000)::bigint)", until, from)
+}
+
 // lockJob takes the job row lock and returns the job's status.
 func lockJob(ctx context.Context, tx pgx.Tx, jobID uuid.UUID) (string, error) {
 	var status string
@@ -508,6 +545,8 @@ func failJob(ctx context.Context, tx pgx.Tx, jobID uuid.UUID, reason string) err
 	if _, err := tx.Exec(ctx, `
 		UPDATE export_chunks
 		   SET status = 'FAILED', lease_owner = NULL, lease_expires_at = NULL,
+		       -- In-flight attempts are banked up to their last heartbeat.
+		       compute_ms = compute_ms + `+bankedMs("updated_at", "leased_at")+`, leased_at = NULL,
 		       last_error = $2, updated_at = now()
 		 WHERE job_id = $1 AND status IN ('PENDING', 'LEASED')`,
 		jobID, reason,
