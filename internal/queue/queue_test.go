@@ -601,3 +601,109 @@ func TestMux_ExhaustedMuxFailsJobAndVoidsHold(t *testing.T) {
 	}
 	f.assertVoided(f.state(crashed, crashedAccount))
 }
+
+type progressRow struct {
+	framesRendered int
+	computeMs      int64
+	leased         bool
+}
+
+func (f *fixture) progress(chunkID uuid.UUID) progressRow {
+	f.t.Helper()
+	var p progressRow
+	if err := f.pool.QueryRow(f.ctx,
+		`SELECT frames_rendered, compute_ms, leased_at IS NOT NULL FROM export_chunks WHERE id = $1`, chunkID,
+	).Scan(&p.framesRendered, &p.computeMs, &p.leased); err != nil {
+		f.t.Fatalf("load progress: %v", err)
+	}
+	return p
+}
+
+// backdate pretends the current attempt claimed the chunk `ago` before its
+// last heartbeat, so banked compute time is large enough to assert on.
+func (f *fixture) backdate(l queue.Lease, ago time.Duration) {
+	f.t.Helper()
+	if _, err := f.pool.Exec(f.ctx,
+		`UPDATE export_chunks SET leased_at = updated_at - $2 * interval '1 millisecond' WHERE id = $1`,
+		l.ChunkID, ago.Milliseconds(),
+	); err != nil {
+		f.t.Fatalf("backdate lease: %v", err)
+	}
+}
+
+// Heartbeats record real frame progress (clamped to the chunk), a reclaim
+// banks the dead attempt's time up to its last heartbeat and restarts
+// progress, and completion banks the live attempt and fills progress.
+func TestHeartbeat_RecordsProgressAndBanksCompute(t *testing.T) {
+	f := newFixture(t)
+	q := queue.New(f.pool, 3)
+	jobID, accountID := f.newJob(1)
+	if _, err := f.pool.Exec(f.ctx, `UPDATE export_chunks SET frames = 100 WHERE job_id = $1`, jobID); err != nil {
+		t.Fatalf("set frames: %v", err)
+	}
+
+	dead := f.claim(q, "dead")
+	if p := f.progress(dead.ChunkID); p.framesRendered != 0 || p.computeMs != 0 || !p.leased {
+		t.Fatalf("after claim: %+v, want 0 frames, 0ms, leased", p)
+	}
+	if _, err := q.Heartbeat(f.ctx, dead, 40, longLease); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if p := f.progress(dead.ChunkID); p.framesRendered != 40 {
+		t.Fatalf("after heartbeat(40): %d frames, want 40", p.framesRendered)
+	}
+	if _, err := q.Heartbeat(f.ctx, dead, 500, longLease); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if p := f.progress(dead.ChunkID); p.framesRendered != 100 {
+		t.Fatalf("after heartbeat(500): %d frames, want clamped to 100", p.framesRendered)
+	}
+	if _, err := q.Extend(f.ctx, dead, longLease); err != nil {
+		t.Fatalf("Extend: %v", err)
+	}
+	if p := f.progress(dead.ChunkID); p.framesRendered != 100 {
+		t.Fatalf("after Extend: %d frames, want unchanged 100", p.framesRendered)
+	}
+
+	// The worker dies 3s into its attempt; another reclaims the chunk.
+	f.backdate(dead, 3*time.Second)
+	f.expire(dead)
+	heir := f.claim(q, "heir")
+	p := f.progress(heir.ChunkID)
+	if p.framesRendered != 0 || p.computeMs < 2_900 || p.computeMs > 3_100 || !p.leased {
+		t.Fatalf("after reclaim: %+v, want 0 frames, ~3000ms banked, leased", p)
+	}
+	if _, err := q.Heartbeat(f.ctx, dead, 10, longLease); !errors.Is(err, queue.ErrLeaseLost) {
+		t.Errorf("zombie Heartbeat: got %v, want ErrLeaseLost", err)
+	}
+
+	f.backdate(heir, 2*time.Second)
+	if done, err := q.Complete(f.ctx, heir); err != nil || !done {
+		t.Fatalf("Complete: done=%v err=%v", done, err)
+	}
+	p = f.progress(heir.ChunkID)
+	if p.framesRendered != 100 || p.computeMs < 4_900 || p.leased {
+		t.Fatalf("after complete: %+v, want 100 frames, >=5000ms banked, not leased", p)
+	}
+	f.mux(q, jobID)
+	f.assertCaptured(f.state(jobID, accountID), 1)
+}
+
+// A retry restarts progress from frame 0 and banks the failed attempt.
+func TestFail_ResetsProgressAndBanksCompute(t *testing.T) {
+	f := newFixture(t)
+	q := queue.New(f.pool, 3)
+	f.newJob(1)
+
+	l := f.claim(q, "w1")
+	if _, err := q.Heartbeat(f.ctx, l, 25, longLease); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	f.backdate(l, time.Second)
+	if failed, err := q.Fail(f.ctx, l, "boom"); err != nil || failed {
+		t.Fatalf("Fail: jobFailed=%v err=%v, want a retry", failed, err)
+	}
+	if p := f.progress(l.ChunkID); p.framesRendered != 0 || p.computeMs < 1_000 || p.leased {
+		t.Fatalf("after retryable fail: %+v, want 0 frames, >=1000ms banked, not leased", p)
+	}
+}

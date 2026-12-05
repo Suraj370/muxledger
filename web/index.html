@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>muxledger · export control</title>
+<style>
+  :root {
+    --bg: #06080a;
+    --panel: #0b0f13;
+    --panel-2: #0f151a;
+    --line: #1b252e;
+    --line-2: #26333e;
+    --text: #eef3f6;
+    --dim: #7f8e99;
+    --faint: #4a5761;
+    --green: #39ff88;
+    --green-d: #11502e;
+    --cyan: #2fd6ff;
+    --cyan-d: #0b3f4e;
+    --amber: #ffb41f;
+    --amber-d: #4d3606;
+    --red: #ff4b5c;
+    --red-d: #4a1219;
+    --violet: #b78cff;
+    --display: "Bahnschrift", "DIN Alternate", "D-DIN", "Barlow", "Arial Narrow", sans-serif;
+    --mono: "Cascadia Mono", "JetBrains Mono", "SF Mono", ui-monospace, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background:
+      radial-gradient(ellipse 80% 60% at 50% 0%, #0d1a20 0%, transparent 70%),
+      linear-gradient(var(--line) 1px, transparent 1px) 0 0 / 100% 48px,
+      linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / 48px 100%,
+      var(--bg);
+    background-blend-mode: normal, soft-light, soft-light, normal;
+    color: var(--text);
+    font: 15px/1.4 var(--display);
+    font-variant-numeric: tabular-nums;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) 236px;
+    overflow: hidden;
+  }
+  .num, .mono { font-family: var(--mono); }
+  .label {
+    font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--dim);
+  }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .reveal { animation: rise .5s cubic-bezier(.2,.7,.2,1) both; }
+
+  /* ---------------- top bar ---------------- */
+  header {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: stretch;
+    border-bottom: 1px solid var(--line-2);
+    background: linear-gradient(180deg, #0c1217, #090d10);
+  }
+  .brand {
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 16px 28px; border-right: 1px solid var(--line-2); min-width: 250px;
+  }
+  .brand b {
+    font-size: 26px; font-weight: 700; letter-spacing: .04em; font-stretch: semi-condensed;
+  }
+  .brand b i { color: var(--green); font-style: normal; }
+  .brand span { margin-top: 2px; }
+  .ledger { display: flex; align-items: stretch; }
+  .stat {
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 12px 28px; border-right: 1px solid var(--line);
+  }
+  .stat .v { font-family: var(--mono); font-size: 30px; font-weight: 600; line-height: 1.1; margin-top: 4px; }
+  .stat .v small { font-size: 14px; color: var(--dim); font-weight: 400; margin-left: 4px; }
+  .stat.reserved .v { color: var(--amber); }
+  .stat.available .v { color: var(--cyan); }
+  .flash { animation: flash .9s ease-out; }
+  @keyframes flash { from { text-shadow: 0 0 18px currentColor; } to { text-shadow: none; } }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    font: 600 14px/1 var(--mono); letter-spacing: .08em;
+    padding: 7px 12px; border: 1px solid var(--line-2); border-radius: 3px; color: var(--dim);
+    width: max-content;
+  }
+  .badge::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .badge.HELD     { color: var(--amber); border-color: var(--amber-d); background: #1a1203; }
+  .badge.CAPTURED { color: var(--green); border-color: var(--green-d); background: #04170d; }
+  .badge.VOIDED   { color: var(--red);   border-color: var(--red-d);   background: #1a0609; }
+  .badge.HELD::before { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .hold .badge { margin-top: 6px; font-size: 16px; }
+
+  .actions { display: flex; align-items: center; gap: 12px; padding: 0 24px; }
+  button {
+    font: 700 15px/1 var(--display); letter-spacing: .12em; text-transform: uppercase;
+    cursor: pointer; border-radius: 3px; padding: 15px 22px;
+    transition: transform .08s, box-shadow .2s, opacity .2s;
+  }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .35; cursor: not-allowed; }
+  #start {
+    background: var(--green); color: #022010; border: 0;
+    box-shadow: 0 0 0 1px #6dffab inset, 0 0 28px #39ff8840;
+  }
+  #start:hover:not(:disabled) { box-shadow: 0 0 0 1px #b4ffd2 inset, 0 0 36px #39ff8870; }
+  #replay { background: transparent; color: var(--text); border: 1px solid var(--line-2); font-size: 13px; padding: 14px 16px; }
+  #replay:hover:not(:disabled) { border-color: var(--dim); }
+
+  /* ---------------- main ---------------- */
+  main { display: grid; grid-template-rows: auto minmax(0, 1fr); padding: 22px 28px 16px; gap: 18px; min-height: 0; }
+  .job-head { display: grid; grid-template-columns: auto 1fr auto; gap: 32px; align-items: end; }
+  .pct { font: 700 88px/0.9 var(--display); font-stretch: condensed; letter-spacing: -.02em; }
+  .pct small { font-size: 38px; color: var(--dim); margin-left: 2px; }
+  .job-meta { display: flex; flex-direction: column; gap: 10px; padding-bottom: 4px; }
+  .job-line { display: flex; align-items: center; gap: 14px; font-size: 18px; }
+  .job-id { font-family: var(--mono); color: var(--dim); font-size: 15px; }
+  .frames { font-family: var(--mono); font-size: 22px; }
+  .frames .of { color: var(--dim); }
+  .status-chip {
+    font: 700 15px/1 var(--mono); letter-spacing: .12em; padding: 7px 12px; border-radius: 3px;
+    border: 1px solid currentColor; color: var(--dim);
+  }
+  .status-chip.PENDING   { color: var(--text); }
+  .status-chip.RUNNING   { color: var(--cyan); background: #06222b; }
+  .status-chip.MUXING    { color: var(--violet); background: #1a1030; }
+  .status-chip.COMPLETED { color: var(--green); background: #04170d; }
+  .status-chip.FAILED, .status-chip.CANCELLED { color: var(--red); background: #1a0609; }
+
+  .kpis { display: grid; grid-template-columns: repeat(4, auto); gap: 0; border: 1px solid var(--line-2); background: var(--panel); }
+  .kpi { padding: 10px 20px; border-right: 1px solid var(--line); min-width: 150px; }
+  .kpi:last-child { border-right: 0; }
+  .kpi .v { font: 600 24px/1.15 var(--mono); margin-top: 3px; }
+  .kpi .v.cost { color: var(--green); }
+  .kpi .sub { font: 11px var(--mono); color: var(--faint); margin-top: 2px; white-space: nowrap; }
+
+  .overall { position: relative; height: 30px; margin-top: 14px; background: var(--panel-2); border: 1px solid var(--line-2); overflow: hidden; }
+  .overall .fill {
+    position: absolute; inset: 0 auto 0 0; width: 0;
+    background: linear-gradient(90deg, #17c968, var(--green));
+    box-shadow: 0 0 24px #39ff8866;
+    transition: width .38s linear;
+  }
+  .overall.MUXING .fill { background: linear-gradient(90deg, #7d55d6, var(--violet)); box-shadow: 0 0 24px #b78cff66; }
+  .overall.FAILED .fill { background: var(--red); box-shadow: none; }
+  .overall .ticks { position: absolute; inset: 0; pointer-events: none; }
+  .overall .ticks i { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bg); opacity: .85; }
+
+  .board { display: grid; grid-template-rows: auto minmax(0, 1fr); border: 1px solid var(--line-2); background: #090d10e6; min-height: 0; }
+  .board-head, .chunk {
+    display: grid; grid-template-columns: 64px minmax(0, 1fr) 140px 190px 120px 140px;
+    align-items: center; gap: 18px; padding: 0 18px;
+  }
+  .board-head { height: 34px; border-bottom: 1px solid var(--line-2); }
+  .chunks { overflow-y: auto; display: grid; grid-auto-rows: minmax(46px, 72px); }
+  .chunk { border-bottom: 1px solid var(--line); transition: background .3s; }
+  .chunk:last-child { border-bottom: 0; }
+  .chunk .idx { font: 600 17px var(--mono); color: var(--dim); }
+  .cbar { position: relative; height: 26px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; }
+  .cfill { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--line-2); transition: width .38s linear, background .3s; }
+  .ctext { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); font: 12px var(--mono); color: var(--text); text-shadow: 0 1px 2px #000; }
+  .worker { font: 600 16px var(--mono); }
+  .worker.gone { color: var(--faint); }
+  .att { font: 600 14px var(--mono); color: var(--dim); display: flex; gap: 8px; align-items: center; }
+  .att .tag {
+    font-size: 11px; letter-spacing: .12em; padding: 4px 7px; border-radius: 2px;
+    color: #1a1000; background: var(--amber); box-shadow: 0 0 16px #ffb41f55;
+  }
+  .cstatus { font: 700 13px var(--mono); letter-spacing: .1em; color: var(--dim); }
+  .lease { font: 14px var(--mono); color: var(--dim); }
+
+  .chunk.LEASED .cfill {
+    background: repeating-linear-gradient(-45deg, var(--cyan) 0 10px, #22b4d8 10px 20px);
+    background-size: 28.28px 28.28px; animation: march .8s linear infinite;
+  }
+  @keyframes march { to { background-position: 28.28px 0; } }
+  .chunk.LEASED .cstatus, .chunk.LEASED .worker { color: var(--cyan); }
+  .chunk.DONE .cfill { background: var(--green); }
+  .chunk.DONE .cstatus { color: var(--green); }
+  .chunk.FAILED .cfill { background: var(--red); }
+  .chunk.FAILED .cstatus { color: var(--red); }
+  .chunk.expired { background: #1c070b; }
+  .chunk.expired .cfill { background: repeating-linear-gradient(-45deg, var(--red) 0 6px, #5a1520 6px 12px); animation: none; }
+  .chunk.expired .cstatus, .chunk.expired .lease { color: var(--red); }
+  .chunk.reclaimed { background: #1a1303; box-shadow: inset 3px 0 0 var(--amber); }
+  .chunk.reclaimed .idx { color: var(--amber); }
+  .chunk.reclaimed.LEASED .cfill { background: repeating-linear-gradient(-45deg, var(--amber) 0 10px, #e0960a 10px 20px); background-size: 28.28px 28.28px; }
+  .chunk.reclaimed.DONE .cfill { background: linear-gradient(90deg, var(--green) 0 calc(100% - 6px), var(--amber) 0); }
+
+  .idle {
+    display: grid; place-content: center; text-align: center; gap: 14px; color: var(--dim); font-size: 18px;
+  }
+  .idle code {
+    font: 15px var(--mono); color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line-2); padding: 10px 16px; border-radius: 3px; display: inline-block;
+  }
+
+  /* ---------------- event log ---------------- */
+  footer { display: grid; grid-template-rows: auto minmax(0, 1fr); border-top: 1px solid var(--line-2); background: #05070999; }
+  .log-head { display: flex; justify-content: space-between; align-items: center; padding: 9px 28px; border-bottom: 1px solid var(--line); }
+  .live { color: var(--green); }
+  .live::before { content: "● "; animation: pulse 1.2s infinite; }
+  .live.off { color: var(--faint); }
+  .live.off::before { animation: none; }
+  #log { overflow-y: auto; padding: 8px 28px 12px; font: 14px/1.65 var(--mono); }
+  .ev { display: grid; grid-template-columns: 112px 104px 1fr; gap: 14px; animation: rise .25s ease-out both; }
+  .ev .t { color: var(--faint); }
+  .ev .k { font-weight: 700; letter-spacing: .06em; }
+  .ev .m { color: #c9d3d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ev .m b { color: var(--text); font-weight: 600; }
+  .k.http, .k.job { color: var(--dim); }
+  .k.replay { color: var(--cyan); }
+  .k.claim { color: var(--cyan); }
+  .k.done { color: var(--green); }
+  .k.expired, .k.error, .k.voided, .k.failed { color: var(--red); }
+  .k.handoff, .k.retry, .k.hint { color: var(--amber); }
+  .k.mux { color: var(--violet); }
+  .k.captured { color: var(--green); }
+  .ev.loud { background: linear-gradient(90deg, #ffffff0a, transparent 60%); }
+
+  ::-webkit-scrollbar { width: 8px; }
+  ::-webkit-scrollbar-thumb { background: var(--line-2); }
+</style>
+</head>
+<body>
+
+<header class="reveal">
+  <div class="brand">
+    <b>MUX<i>/</i>LEDGER</b>
+    <span class="label">Export control · demo account</span>
+  </div>
+  <div class="ledger">
+    <div class="stat"><span class="label">Balance</span><span class="v" id="balance">—</span></div>
+    <div class="stat reserved"><span class="label">Reserved</span><span class="v" id="reserved">—</span></div>
+    <div class="stat available"><span class="label">Available</span><span class="v" id="available">—</span></div>
+    <div class="stat hold"><span class="label">Credit hold</span><span class="badge" id="hold">NONE</span></div>
+  </div>
+  <div class="actions">
+    <button id="replay" disabled title="Re-send the last request with the same Idempotency-Key">Replay key</button>
+    <button id="start">▶ Start demo export</button>
+  </div>
+</header>
+
+<main>
+  <section class="reveal" style="animation-delay:.08s">
+    <div class="job-head">
+      <div class="pct" id="pct">0<small>%</small></div>
+      <div class="job-meta">
+        <div class="job-line">
+          <span class="status-chip" id="status">IDLE</span>
+          <span class="frames num" id="frames"><span class="of">— / — frames</span></span>
+        </div>
+        <span class="job-id" id="jobid">no job</span>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><div class="label">Chunks done</div><div class="v" id="k-chunks">—</div><div class="sub" id="k-mux">mux —</div></div>
+        <div class="kpi"><div class="label">Compute</div><div class="v" id="k-compute">—</div><div class="sub">sum of chunk attempts</div></div>
+        <div class="kpi"><div class="label">Est. AWS cost</div><div class="v cost" id="k-cost">—</div><div class="sub" id="k-model">—</div></div>
+        <div class="kpi"><div class="label">Wall clock</div><div class="v" id="k-elapsed">—</div><div class="sub" id="k-speed">—</div></div>
+      </div>
+    </div>
+    <div class="overall" id="overall"><div class="fill" id="overall-fill"></div><div class="ticks" id="ticks"></div></div>
+  </section>
+
+  <section class="board reveal" style="animation-delay:.16s">
+    <div class="board-head label">
+      <span>GOP</span><span>Frames rendered</span><span>Worker</span><span>Attempts</span><span>Status</span><span>Lease · compute</span>
+    </div>
+    <div class="chunks" id="chunks">
+      <div class="idle" id="idle">
+        <div>No export running. Start one, then bring up workers:</div>
+        <div><code>go run ./cmd/worker -id w1</code>&nbsp; <code>go run ./cmd/worker -id w2</code></div>
+        <div class="label">Kill a worker mid-render to watch its lease expire and another worker reclaim the chunk.</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="reveal" style="animation-delay:.24s">
+  <div class="log-head">
+    <span class="label">Event log · lease expirations · worker handoffs · settlement</span>
+    <span class="label live off" id="live">stream idle</span>
+  </div>
+  <div id="log"></div>
+</footer>
+
+<script>
+"use strict";
+const DEMO_ACCOUNT = "00000000-0000-0000-0000-000000000001";
+const $ = (id) => document.getElementById(id);
+const nf = new Intl.NumberFormat("en-US");
+const TERMINAL = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
+
+let es = null, prev = null, jobId = null, lastKey = null, active = false;
+let lastWorker = {}, hinted = false, watchStarted = 0, rows = [];
+
+// ---------- formatting ----------
+const short = (id) => String(id).slice(0, 8);
+const pad = (i) => "#" + String(i).padStart(2, "0");
+function secs(ms) {
+  if (ms == null) return "—";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + "s";
+  const m = Math.floor(ms / 60000);
+  return m + "m" + String(Math.floor((ms % 60000) / 1000)).padStart(2, "0") + "s";
+}
+function usd(v) { return "$" + (v < 0.01 ? v.toFixed(5) : v.toFixed(4)); }
+function clock(d) {
+  const t = d ? new Date(d) : new Date();
+  return t.toTimeString().slice(0, 8) + "." + String(t.getMilliseconds()).padStart(3, "0");
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function newKey() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- event log ----------
+const LOUD = new Set(["expired", "handoff", "captured", "voided", "failed", "replay"]);
+function log(kind, html, at) {
+  const box = $("log");
+  const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  const row = document.createElement("div");
+  row.className = "ev" + (LOUD.has(kind) ? " loud" : "");
+  row.innerHTML = `<span class="t">${clock(at)}</span><span class="k ${kind}">${kind.toUpperCase()}</span><span class="m">${html}</span>`;
+  box.appendChild(row);
+  while (box.children.length > 400) box.firstChild.remove();
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+// ---------- ledger ----------
+function setNum(el, value) {
+  const text = nf.format(value);
+  if (el.dataset.v !== text) {
+    el.innerHTML = `${text}<small>cr</small>`;
+    if (el.dataset.v) { el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash"); }
+    el.dataset.v = text;
+  }
+}
+function renderAccount(a) {
+  setNum($("balance"), a.balance_credits);
+  setNum($("reserved"), a.reserved_credits);
+  setNum($("available"), a.available_credits);
+}
+function renderHold(h) {
+  const el = $("hold");
+  el.className = "badge " + (h ? h.status : "");
+  el.textContent = h ? `${h.status} · ${nf.format(h.amount)} cr` : "NONE";
+}
+async function loadAccount() {
+  try {
+    const r = await fetch("/accounts/" + DEMO_ACCOUNT);
+    if (r.ok) renderAccount(await r.json());
+  } catch (e) { log("error", "could not load account: " + esc(e.message)); }
+}
+
+// ---------- export request ----------
+async function startExport(replay) {
+  const key = replay ? lastKey : newKey();
+  $("start").disabled = true; $("replay").disabled = true;
+  log("http", `POST /export · Idempotency-Key <b>${esc(short(key))}…</b>${replay ? " (same key again)" : ""}`);
+  let r, body;
+  try {
+    r = await fetch("/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify({ account_id: DEMO_ACCOUNT }),
+    });
+    body = await r.json();
+  } catch (e) {
+    log("error", "request failed: " + esc(e.message));
+    syncButtons(); return;
+  }
+  if (!r.ok) {
+    log("error", `${r.status} · ${esc(body.error || r.statusText)}`);
+    syncButtons(); return;
+  }
+  lastKey = key;
+  if (body.replayed) {
+    log("replay", `<b>200 OK</b> · replayed job ${short(body.job_id)} · no new job, no second hold · ${nf.format(body.cost_credits)} cr reserved once`);
+  } else {
+    log("http", `<b>201 Created</b> · job ${short(body.job_id)} · ${body.chunks} GOP chunks · ${nf.format(body.total_frames)} frames · ${nf.format(body.cost_credits)} cr held`);
+  }
+  if (body.job_id !== jobId) watch(body.job_id);
+  syncButtons();
+}
+function syncButtons() {
+  $("start").disabled = active;
+  $("replay").disabled = !lastKey;
+}
+
+// ---------- SSE ----------
+function watch(id) {
+  if (es) es.close();
+  jobId = id; prev = null; lastWorker = {}; hinted = false; watchStarted = Date.now(); rows = [];
+  active = true; syncButtons();
+  history.replaceState(null, "", "#" + id);
+  $("chunks").innerHTML = "";
+  setLive(true);
+  es = new EventSource(`/export/${id}/events`);
+  es.addEventListener("snapshot", (e) => onSnapshot(JSON.parse(e.data)));
+  es.addEventListener("unavailable", (e) => log("error", esc(JSON.parse(e.data).error) + " · retrying"));
+  es.addEventListener("end", () => { es.close(); es = null; setLive(false); active = false; syncButtons(); });
+  es.onerror = () => {
+    if (es && es.readyState === EventSource.CONNECTING) log("error", "stream dropped · reconnecting");
+    else if (es && es.readyState === EventSource.CLOSED) { setLive(false); active = false; syncButtons(); }
+  };
+}
+function setLive(on) {
+  const el = $("live");
+  el.className = "label live" + (on ? "" : " off");
+  el.textContent = on ? "live · SSE 400ms" : "stream closed";
+}
+
+function onSnapshot(s) {
+  for (const c of s.chunks) if (c.worker_id) lastWorker[c.chunk_index] = c.worker_id;
+  diff(prev, s);
+  render(s);
+  prev = s;
+}
+
+// Turn the difference between two snapshots into log lines.
+function diff(p, s) {
+  const at = s.server_time;
+  if (!p) {
+    log("job", `watching job <b>${short(s.job_id)}</b> · ${s.status} · ${s.progress.total_chunks} chunks · hold ${s.hold.status} ${nf.format(s.hold.amount)} cr`, at);
+    if (TERMINAL.has(s.status)) return;
+  }
+  if (p) {
+    s.chunks.forEach((c, i) => {
+      const pc = p.chunks[i];
+      if (!pc) return;
+      const n = pad(c.chunk_index);
+      if (c.lease_expired && !pc.lease_expired) {
+        log("expired", `chunk ${n} lease expired · <b>${esc(c.worker_id)}</b> stopped heartbeating at ${nf.format(c.frames_rendered)}/${nf.format(c.frames)} frames`, at);
+      }
+      if (c.attempts > pc.attempts) {
+        const w = esc(c.worker_id || lastWorker[c.chunk_index] || "?");
+        if (pc.status === "LEASED") {
+          const from = esc(pc.worker_id);
+          log("handoff", `chunk ${n} reclaimed · <b>${from} → ${w}</b> · attempt ${c.attempts}`, at);
+        } else if (c.attempts > 1) {
+          log("retry", `chunk ${n} re-leased to <b>${w}</b> · attempt ${c.attempts}`, at);
+        } else {
+          log("claim", `chunk ${n} leased to <b>${w}</b> · ${nf.format(c.frames)} frames`, at);
+        }
+      }
+      if (c.status !== pc.status) {
+        if (c.status === "DONE") {
+          log("done", `chunk ${n} rendered by <b>${esc(lastWorker[c.chunk_index] || "?")}</b> · ${nf.format(c.frames)} frames · ${secs(c.compute_ms)} compute${c.attempts > 1 ? ` · ${c.attempts} attempts` : ""}`, at);
+        } else if (c.status === "PENDING" && pc.status === "LEASED" && c.attempts === pc.attempts) {
+          log("retry", `chunk ${n} failed on <b>${esc(pc.worker_id)}</b> · requeued · ${esc(c.last_error || "")}`, at);
+        } else if (c.status === "FAILED") {
+          log("failed", `chunk ${n} FAILED · ${esc(c.last_error || "")}`, at);
+        }
+      }
+    });
+    if (s.mux.attempts > p.mux.attempts) {
+      // A fast mux can be claimed and finished between two polls.
+      const who = s.mux.worker_id ? `leased to <b>${esc(s.mux.worker_id)}</b>` : "ran";
+      log("mux", `mux step ${who} · attempt ${s.mux.attempts}${s.mux.attempts > 1 ? " · previous muxer lost its lease" : ""}`, at);
+    }
+    if (p.status !== s.status) {
+      const kind = { COMPLETED: "done", FAILED: "failed", MUXING: "mux" }[s.status] || "job";
+      log(kind, `job ${p.status} → <b>${s.status}</b>`, at);
+    }
+  }
+  if ((!p && s.hold.status !== "HELD") || (p && p.hold.status !== s.hold.status)) {
+    if (s.hold.status === "CAPTURED") {
+      log("captured", `hold <b>CAPTURED</b> · ${nf.format(s.hold.amount)} cr charged exactly once · balance ${nf.format(s.account.balance_credits)} cr`, at);
+    } else if (s.hold.status === "VOIDED") {
+      log("voided", `hold <b>VOIDED</b> · ${nf.format(s.hold.amount)} cr released · ${esc(s.last_error || "")}`, at);
+    }
+  }
+  if (TERMINAL.has(s.status) && (!p || !TERMINAL.has(p.status)) && s.status === "COMPLETED") {
+    log("done", `export complete · wall ${secs(s.elapsed_ms)} · compute ${secs(s.compute_ms)} · est. ${usd(s.estimated_aws_cost_usd)}`, at);
+  }
+  if (!hinted && s.status === "PENDING" && s.chunks.every((c) => c.attempts === 0) && Date.now() - watchStarted > 2500) {
+    hinted = true;
+    log("hint", "no worker has claimed a chunk yet · start one: <b>go run ./cmd/worker -id w1</b>", at);
+  }
+}
+
+// ---------- render ----------
+function buildRows(s) {
+  const box = $("chunks");
+  box.innerHTML = "";
+  rows = s.chunks.map(() => {
+    const el = document.createElement("div");
+    el.className = "chunk";
+    el.innerHTML = `<span class="idx"></span><div class="cbar"><div class="cfill"></div><span class="ctext"></span></div>
+      <span class="worker"></span><span class="att"></span><span class="cstatus"></span><span class="lease"></span>`;
+    box.appendChild(el);
+    const q = (sel) => el.querySelector(sel);
+    return { el, idx: q(".idx"), fill: q(".cfill"), text: q(".ctext"), worker: q(".worker"), att: q(".att"), status: q(".cstatus"), lease: q(".lease") };
+  });
+  const ticks = $("ticks");
+  ticks.innerHTML = "";
+  let acc = 0;
+  const total = s.progress.total_frames || s.chunks.length;
+  s.chunks.slice(0, -1).forEach((c) => {
+    acc += s.progress.total_frames ? c.frames : 1;
+    const i = document.createElement("i");
+    i.style.left = (acc / total * 100) + "%";
+    ticks.appendChild(i);
+  });
+}
+
+function render(s) {
+  if (rows.length !== s.chunks.length) buildRows(s);
+  const now = Date.parse(s.server_time);
+
+  renderAccount(s.account);
+  renderHold(s.hold);
+
+  const pct = s.progress.ratio * 100;
+  $("pct").innerHTML = `${pct >= 99.95 || pct === 0 ? pct.toFixed(0) : pct.toFixed(1)}<small>%</small>`;
+  $("status").className = "status-chip " + s.status;
+  $("status").textContent = s.status;
+  $("frames").innerHTML = `${nf.format(s.progress.frames_rendered)} <span class="of">/ ${nf.format(s.progress.total_frames)} frames</span>`;
+  $("jobid").textContent = `job ${s.job_id}`;
+  $("overall").className = "overall " + s.status;
+  $("overall-fill").style.width = Math.min(100, pct) + "%";
+
+  $("k-chunks").textContent = `${s.progress.chunks_done} / ${s.progress.total_chunks}`;
+  $("k-mux").textContent = s.mux.worker_id ? `mux · ${s.mux.worker_id} · attempt ${s.mux.attempts}`
+    : s.mux.attempts ? `mux · ${s.mux.attempts} attempt${s.mux.attempts > 1 ? "s" : ""}` : "mux · waiting for chunks";
+  $("k-compute").textContent = secs(s.compute_ms);
+  $("k-cost").textContent = usd(s.estimated_aws_cost_usd);
+  $("k-model").textContent = s.cost_model;
+  $("k-elapsed").textContent = secs(s.elapsed_ms);
+  $("k-speed").textContent = s.elapsed_ms > 0 && s.compute_ms > 0
+    ? `${(s.compute_ms / s.elapsed_ms).toFixed(2)}× parallelism` : "—";
+
+  s.chunks.forEach((c, i) => {
+    const r = rows[i];
+    const reclaimed = c.attempts > 1;
+    r.el.className = `chunk ${c.status}${c.lease_expired ? " expired" : ""}${reclaimed ? " reclaimed" : ""}`;
+    r.idx.textContent = pad(c.chunk_index);
+    const ratio = c.frames ? c.frames_rendered / c.frames : (c.status === "DONE" ? 1 : 0);
+    r.fill.style.width = Math.min(100, ratio * 100) + "%";
+    r.text.textContent = `${nf.format(c.frames_rendered)} / ${nf.format(c.frames)}`;
+    const w = c.worker_id || lastWorker[c.chunk_index];
+    r.worker.textContent = w || "—";
+    r.worker.classList.toggle("gone", !c.worker_id);
+    r.att.innerHTML = c.attempts === 0 ? "—"
+      : `×${c.attempts}${reclaimed ? ' <span class="tag">RECLAIMED</span>' : ""}`;
+    r.status.textContent = c.lease_expired ? "EXPIRED" : c.status;
+    if (c.status === "LEASED" && c.lease_expires_at) {
+      const left = Date.parse(c.lease_expires_at) - now;
+      r.lease.textContent = left >= 0 ? `${(left / 1000).toFixed(1)}s left` : `+${(-left / 1000).toFixed(1)}s over`;
+    } else {
+      r.lease.textContent = c.status === "DONE" ? `${secs(c.compute_ms)} cpu` : "—";
+    }
+  });
+}
+
+// ---------- boot ----------
+$("start").addEventListener("click", () => startExport(false));
+$("replay").addEventListener("click", () => startExport(true));
+loadAccount();
+log("job", "dashboard ready · demo account " + DEMO_ACCOUNT);
+const fromHash = location.hash.slice(1);
+if (/^[0-9a-f-]{36}$/i.test(fromHash)) watch(fromHash);
+</script>
+</body>
+</html>
