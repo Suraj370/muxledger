@@ -105,6 +105,13 @@
     box-shadow: 0 0 0 1px #6dffab inset, 0 0 28px #39ff8840;
   }
   #start:hover:not(:disabled) { box-shadow: 0 0 0 1px #b4ffd2 inset, 0 0 36px #39ff8870; }
+  #source {
+    width: 360px; padding: 13px 14px; border-radius: 3px;
+    font: 13px var(--mono); color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--line-2); outline: none;
+  }
+  #source:focus { border-color: var(--cyan); }
+  #source::placeholder { color: var(--faint); }
   #replay { background: transparent; color: var(--text); border: 1px solid var(--line-2); font-size: 13px; padding: 14px 16px; }
   #replay:hover:not(:disabled) { border-color: var(--dim); }
 
@@ -191,6 +198,8 @@
   .idle {
     display: grid; place-content: center; text-align: center; gap: 14px; color: var(--dim); font-size: 18px;
   }
+  /* Chunk rows are capped at 72px; the idle message takes the whole board. */
+  .chunks:has(> .idle) { grid-auto-rows: 1fr; }
   .idle code {
     font: 15px var(--mono); color: var(--text); background: var(--panel-2);
     border: 1px solid var(--line-2); padding: 10px 16px; border-radius: 3px; display: inline-block;
@@ -221,6 +230,115 @@
 
   ::-webkit-scrollbar { width: 8px; }
   ::-webkit-scrollbar-thumb { background: var(--line-2); }
+
+  /* ---------------- responsive ----------------
+     Wide and tall screens get the single-viewport control room above.
+     Narrower or shorter screens step down in stages; the last two switch
+     to a normal scrolling page so nothing is ever clipped out of reach. */
+  .job-meta { min-width: 0; }
+  .job-id { overflow-wrap: anywhere; }
+  .log-head > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log-head { gap: 16px; }
+  .log-head > .live, .badge { white-space: nowrap; flex-shrink: 0; }
+
+  /* Not enough room beside the job meta: KPIs move to their own row. */
+  @media (max-width: 1439px) {
+    .job-head { grid-template-columns: auto minmax(0, 1fr); gap: 16px 28px; }
+    .kpis { grid-column: 1 / -1; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .kpi { min-width: 0; }
+    .kpi .sub { overflow: hidden; text-overflow: ellipsis; }
+  }
+
+  /* Controls no longer fit beside the ledger: give them their own row. */
+  @media (max-width: 1799px) {
+    header { grid-template-columns: auto 1fr; }
+    .actions { grid-column: 1 / -1; border-top: 1px solid var(--line); padding: 12px 28px; }
+    #source { flex: 1; width: auto; min-width: 0; }
+  }
+
+  /* Laptops and landscape tablets. */
+  @media (max-width: 1179px) {
+    .brand { min-width: 0; padding: 14px 22px; }
+    .stat { padding: 12px 20px; }
+    .stat .v { font-size: 26px; }
+    .actions { padding: 12px 22px; }
+    main { padding: 18px 22px 14px; }
+    .kpi { padding: 10px 16px; }
+    .board-head, .chunk { grid-template-columns: 48px minmax(0, 1fr) 72px 128px 92px 104px; gap: 12px; padding: 0 14px; }
+    .log-head { padding: 9px 22px; }
+    #log { padding: 8px 22px 12px; }
+  }
+
+  /* Small or short screens: stop pinning everything to the viewport and
+     let the page scroll, with the chunk board at its full height. */
+  @media (max-width: 1179px), (max-height: 859px) {
+    html, body { height: auto; }
+    body { display: block; overflow: visible; min-height: 100vh; }
+    main { display: flex; flex-direction: column; }
+    .chunks { overflow: visible; grid-auto-rows: minmax(52px, auto); }
+    .idle { padding: 40px 20px; }
+    footer { display: block; }
+    #log { height: 280px; }
+  }
+
+  /* Phones. */
+  @media (max-width: 699px) {
+    body { font-size: 14px; }
+    header { grid-template-columns: minmax(0, 1fr); }
+    .brand { border-right: 0; border-bottom: 1px solid var(--line); padding: 12px 16px; flex-direction: row; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .brand b { font-size: 22px; }
+    .brand span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+    .ledger { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stat { padding: 10px 16px; border-bottom: 1px solid var(--line); min-width: 0; }
+    .stat:nth-child(2n) { border-right: 0; }
+    .stat .v { font-size: 22px; }
+    .stat .v small { font-size: 12px; }
+    .hold .badge { font-size: 12px; padding: 6px 8px; gap: 6px; letter-spacing: .02em; }
+    .actions { flex-wrap: wrap; gap: 8px; padding: 12px 16px; border-top: 0; }
+    #source { flex: 1 1 100%; }
+    #replay { flex: 0 0 auto; }
+    #start { flex: 1 1 auto; }
+    button { padding: 13px 14px; font-size: 13px; }
+
+    main { padding: 16px 12px 14px; gap: 14px; }
+    .pct { font-size: 60px; }
+    .pct small { font-size: 26px; }
+    .job-head { gap: 14px 16px; align-items: center; }
+    .job-line { flex-wrap: wrap; gap: 8px 12px; }
+    .status-chip { font-size: 13px; padding: 6px 9px; }
+    .frames { font-size: 17px; }
+    .job-id { font-size: 12px; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi { padding: 9px 12px; border-bottom: 1px solid var(--line); }
+    .kpi:nth-child(2n) { border-right: 0; }
+    .kpi:nth-child(n+3) { border-bottom: 0; }
+    .kpi .v { font-size: 20px; }
+    .overall { height: 22px; margin-top: 12px; }
+
+    /* Each chunk becomes a two-line card: bar on top, details beneath. */
+    .board-head { display: none; }
+    .chunks { grid-auto-rows: auto; }
+    .chunk {
+      grid-template-columns: 34px minmax(0, 1fr) auto auto auto;
+      grid-template-areas: "idx bar bar bar bar" ". worker att status lease";
+      gap: 8px 12px; padding: 10px 12px;
+    }
+    .chunk .idx { grid-area: idx; font-size: 14px; }
+    .chunk .cbar { grid-area: bar; height: 22px; }
+    .chunk .worker { grid-area: worker; font-size: 14px; }
+    .chunk .att { grid-area: att; font-size: 13px; gap: 6px; }
+    .chunk .att .tag { font-size: 9px; padding: 3px 5px; }
+    .chunk .cstatus { grid-area: status; font-size: 12px; }
+    .chunk .lease { grid-area: lease; font-size: 12px; text-align: right; }
+    .ctext { font-size: 11px; }
+    .idle { font-size: 15px; }
+    .idle code { font-size: 13px; padding: 8px 12px; }
+
+    .log-head { padding: 9px 12px; }
+    #log { padding: 6px 12px 12px; font-size: 12px; line-height: 1.5; }
+    .ev { grid-template-columns: auto minmax(0, 1fr); gap: 0 10px; padding: 4px 0; border-bottom: 1px solid #ffffff08; }
+    .ev .m { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
+  }
 </style>
 </head>
 <body>
@@ -237,6 +355,9 @@
     <div class="stat hold"><span class="label">Credit hold</span><span class="badge" id="hold">NONE</span></div>
   </div>
   <div class="actions">
+    <input id="source" spellcheck="false" autocomplete="off"
+           placeholder="Your video path (blank = demo clip)"
+           title="Full path to a video file on this computer, e.g. C:\Users\you\Videos\clip.mp4">
     <button id="replay" disabled title="Re-send the last request with the same Idempotency-Key">Replay key</button>
     <button id="start">▶ Start demo export</button>
   </div>
@@ -269,9 +390,9 @@
     </div>
     <div class="chunks" id="chunks">
       <div class="idle" id="idle">
-        <div>No export running. Start one, then bring up workers:</div>
-        <div><code>go run ./cmd/worker -id w1</code>&nbsp; <code>go run ./cmd/worker -id w2</code></div>
-        <div class="label">Kill a worker mid-render to watch its lease expire and another worker reclaim the chunk.</div>
+        <div>No export running. Paste your video's path above, or leave it blank for the demo clip, and click Start.</div>
+        <div><code>./scripts/demo.sh</code> starts 4 workers and prints a <code>kill -9</code> command for each</div>
+        <div class="label">Watch a killed worker's lease expire and another worker reclaim its chunk.</div>
       </div>
     </div>
   </section>
@@ -292,7 +413,8 @@ const $ = (id) => document.getElementById(id);
 const nf = new Intl.NumberFormat("en-US");
 const TERMINAL = new Set(["COMPLETED", "FAILED", "CANCELLED"]);
 
-let es = null, prev = null, jobId = null, lastKey = null, active = false;
+let es = null, prev = null, jobId = null, lastKey = null, lastPayload = null, active = false;
+const outputs = {}; // job id -> where the finished export is written
 let lastWorker = {}, hinted = false, watchStarted = 0, rows = [];
 
 // ---------- formatting ----------
@@ -355,16 +477,27 @@ async function loadAccount() {
 }
 
 // ---------- export request ----------
+// The path typed into the box; Windows "Copy as path" wraps it in quotes.
+function sourcePath() {
+  return $("source").value.trim().replace(/^"(.*)"$/, "$1").trim();
+}
+function fileName(p) { return p.split(/[\\/]/).pop(); }
+
 async function startExport(replay) {
   const key = replay ? lastKey : newKey();
+  // A replay must resend the identical request, or the server rejects the key
+  // as reused with different parameters.
+  const payload = replay ? lastPayload : { account_id: DEMO_ACCOUNT };
+  if (!replay && sourcePath()) payload.source_path = sourcePath();
   $("start").disabled = true; $("replay").disabled = true;
-  log("http", `POST /export · Idempotency-Key <b>${esc(short(key))}…</b>${replay ? " (same key again)" : ""}`);
+  const what = payload.source_path ? esc(fileName(payload.source_path)) : "demo clip";
+  log("http", `POST /export · ${what} · Idempotency-Key <b>${esc(short(key))}…</b>${replay ? " (same key again)" : ""}`);
   let r, body;
   try {
     r = await fetch("/export", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": key },
-      body: JSON.stringify({ account_id: DEMO_ACCOUNT }),
+      body: JSON.stringify(payload),
     });
     body = await r.json();
   } catch (e) {
@@ -376,6 +509,8 @@ async function startExport(replay) {
     syncButtons(); return;
   }
   lastKey = key;
+  lastPayload = payload;
+  outputs[body.job_id] = body.output_path;
   if (body.replayed) {
     log("replay", `<b>200 OK</b> · replayed job ${short(body.job_id)} · no new job, no second hold · ${nf.format(body.cost_credits)} cr reserved once`);
   } else {
@@ -474,6 +609,7 @@ function diff(p, s) {
   }
   if (TERMINAL.has(s.status) && (!p || !TERMINAL.has(p.status)) && s.status === "COMPLETED") {
     log("done", `export complete · wall ${secs(s.elapsed_ms)} · compute ${secs(s.compute_ms)} · est. ${usd(s.estimated_aws_cost_usd)}`, at);
+    if (outputs[s.job_id]) log("done", `saved to <b>${esc(outputs[s.job_id])}</b>`, at);
   }
   if (!hinted && s.status === "PENDING" && s.chunks.every((c) => c.attempts === 0) && Date.now() - watchStarted > 2500) {
     hinted = true;
@@ -557,6 +693,14 @@ function render(s) {
 
 // ---------- boot ----------
 $("start").addEventListener("click", () => startExport(false));
+function syncSourceLabel() {
+  $("start").textContent = sourcePath() ? "▶ Export my video" : "▶ Start demo export";
+  localStorage.setItem("muxledger.source", $("source").value);
+}
+$("source").value = localStorage.getItem("muxledger.source") || "";
+$("source").addEventListener("input", syncSourceLabel);
+$("source").addEventListener("keydown", (e) => { if (e.key === "Enter" && !$("start").disabled) startExport(false); });
+syncSourceLabel();
 $("replay").addEventListener("click", () => startExport(true));
 loadAccount();
 log("job", "dashboard ready · demo account " + DEMO_ACCOUNT);
