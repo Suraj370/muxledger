@@ -120,7 +120,9 @@ Never weaken or edit an existing test to make it pass.
 
 | Workers | Wall clock | Total compute | Speedup |
 |---|---|---|---|
-| 1 | _run `--bench`_ | _run `--bench`_ | 1.00× |
-| 4 | _run `--bench`_ | _run `--bench`_ | _run `--bench`_ |
+| 1 | 13.0s | 12.6s | 1.00× |
+| 4 | 12.1s | 45.1s | 1.08× |
 
-All workers share one host's CPUs, and x264 already uses every core. On one machine, extra workers add fault tolerance; throughput scales with machines.
+Measured on one Windows machine with 24 logical CPUs.
+
+All workers share one host's CPUs, and x264 already uses every core. With 4 workers, four encoders compete for the same cores, so each chunk renders about 3.6× slower (45.1s of compute against 12.6s) and wall clock drops only 7%. On one machine, extra workers add fault tolerance; throughput scales with machines.
