@@ -51,23 +51,29 @@ Then open http://localhost:8080.
 
 ## Demo: kill a worker live
 
-`./scripts/demo.sh` starts Postgres, applies any missing migrations, and builds both binaries. It generates a 2-minute 1080p test clip (`tmp/media/input_2m.mp4`), then starts the API on `:8080` and `worker-1`…`worker-4`. For each worker it prints the PID and a ready-to-copy kill command:
+`./scripts/demo.sh` starts Postgres, applies any missing migrations, and builds both binaries. It generates a 2-minute 1080p test clip (`tmp/media/input_2m.mp4`), then starts the API on `:8080` and `worker-1`…`worker-4`. For each worker it prints the PID and a ready-to-copy kill command for bash and for PowerShell:
 
 ```
-  worker-1  pid 595      kill -9 595
-  worker-2  pid 600      kill -9 600
+  worker-1  pid 1299     kill -9 1299     (PowerShell: Stop-Process -Force -Id 32752)
+  worker-2  pid 1306     kill -9 1306     (PowerShell: Stop-Process -Force -Id 5332)
   ...
 ```
 
-1. Click **Start demo export**. The clip is split into 8 GOP chunks, and each chunk's bar shows which worker holds it.
-2. From a second terminal, run one worker's `kill -9` while its chunk is rendering. Its FFmpeg dies with it (Linux and Windows), and that chunk's progress freezes. Its lease counts down.
-3. After 15 s the lease expires: the row turns red, and the log shows `EXPIRED`.
-4. A surviving worker reclaims the chunk. The log shows a `HANDOFF` line (`worker-2 → worker-3 · attempt 2`), and the row turns amber, marked `×2 RECLAIMED`.
-5. The export completes, and the hold badge flips to `CAPTURED`, charged exactly once. **Replay key** resends the same request and gets `200`, with no second charge.
+The recording at the end of this section runs the demo on Windows with a user-supplied video instead of the test clip:
 
-**Your own video:** paste its full path into the box in the dashboard's top bar (a path in quotes from Windows "Copy as path" works), then click **Export my video**. It is split at its own keyframes, so a file with sparse keyframes gets fewer chunks than requested. The export is video only, since audio isn't supported yet. When the export finishes, the event log prints where it was saved (`tmp/exports/`).
+1. Start `scripts/demo.sh` from PowerShell through Git Bash, then open http://localhost:8080.
+2. In File Explorer, right-click a video, choose **Copy as path**, paste the path into the dashboard's top bar, and click **Export my video**. The API returns `201 Created`: one job split into 8 GOP chunks (3,602 frames), with its credits reserved as a `HELD` hold.
+3. The four workers each lease a chunk, render it, then lease the next four. Each row shows frames rendered, the worker holding it, and the time left on its lease.
+4. While worker-2 is rendering chunk #04 (139 / 476 frames), run its `Stop-Process -Force -Id 5332` in a second terminal. Worker-2 and its FFmpeg die together. Chunk #04 stops moving while the other chunks finish, and its lease counts down to zero.
+5. When the lease expires, worker-4 reclaims the chunk. The log shows `HANDOFF chunk #04 reclaimed · worker-2 → worker-4 · attempt 2`, and the row turns amber, marked `×2 RECLAIMED`.
+6. Worker-4 runs the mux step, and the job moves `RUNNING → MUXING → COMPLETED`. The hold flips to `CAPTURED`: 21 credits, charged exactly once. The export took 30.6 s of wall clock for 1 m 04 s of compute.
+7. The log prints where the file was saved. The MP4 in `tmp/exports/` plays normally.
 
 The exported video is identical to one rendered without a crash: that is the point. The crash shows up only on the dashboard, in `tmp/logs/`, and as `attempts = 2` on the reclaimed chunk.
+
+**The test clip:** leave the path box blank and click **Start demo export**. It is also split into 8 GOP chunks. **Replay key** resends the last request with the same `Idempotency-Key` and gets `200`, with no second charge.
+
+**Your own video:** a path in quotes from "Copy as path" works as-is. The file is split at its own keyframes, so one with sparse keyframes gets fewer chunks than requested. The export is video only, since audio isn't supported yet.
 
 Chunks of the demo clip render in about 6 s. For more time to catch one mid-render, start with `CHUNKS=4 ./scripts/demo.sh`: 4 longer chunks, one per worker.
 
@@ -81,6 +87,8 @@ $env:CHUNKS = 4   # optional: longer chunks
 ```
 
 Each worker line also prints a `Stop-Process -Force -Id …` command for PowerShell.
+
+![Exporting a video on Windows, killing worker-2 mid-chunk with Stop-Process, and watching worker-4 reclaim the chunk while the hold is captured once](docs/demo.gif)
 
 ## Why These Trade-offs
 
